@@ -1,6 +1,7 @@
 DEV		?= FALSE
 ARGS	?=
-CFLAGS	?= -fPIC
+AR	?= ar
+CFLAGS	?= -fPIC -Wall -Wextra
 ifneq (${DEV}, FALSE)
 	ifeq (${DEV},GDB)
 		CFLAGS += -g
@@ -20,7 +21,20 @@ run-test:
 build-test:
 	$(MAKE) -C test build $(ARGS) DEV=$(DEV)
 
-build-lib: $(OBJS)
+LIB := libterminal_interceptor.a
+
+build-lib: $(LIB)
+
+$(LIB): $(OBJS)
+	$(AR) rcs $@ $(OBJS)
+
+tests/unit/test_pty: tests/unit/test_pty.c $(LIB)
+	$(CC) $(CFLAGS) -I. tests/unit/test_pty.c $(LIB) -o $@
+
+test: tests/unit/test_pty
+	./tests/unit/test_pty
 
 clean:
-	rm -rfv $(OBJS)
+	rm -rfv $(OBJS) $(LIB) tests/unit/test_pty
+
+.PHONY: build-lib test clean

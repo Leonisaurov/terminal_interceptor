@@ -1,138 +1,99 @@
 #include "command.h"
 
-#include <assert.h>
-#include <sys/ioctl.h>
-#include <pty.h>
-
-#include <poll.h>
-#include <wait.h>
-
-#include <unistd.h>
-#include <stdio.h>
-#include <stdlib.h>
-
 #include "debug.h"
-#include "config.h"
+#include "pty.h"
 #include "terminal.h"
 
+#include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
 
-void encapsule_cmd(Cmd *cmd) {
-    set_raw_terminal(cmd->term_snap, STDIN_FILENO);
-    int flags;
-    set_nonblockig_input(STDIN_FILENO, &flags);
+typedef struct {
+    Cmd* cmd;
+    ti_pty* pty;
+} ti_ctx;
+
+static void output_cb(const char* data, size_t len, void* context) {
+    ti_ctx* ctx = context;
+    Cmd* cmd = ctx->cmd;
+
+    if (cmd->processStdout == TI_DONT_LISTEN ||
+        cmd->processStdout == TI_DONT_INTERCEPT) {
+        return;  // the pump handles pass-through
+    }
+    if (cmd->processStdout(cmd, data, (int)len) == 1) {
+        ti_write_all(STDOUT_FILENO, data, len);
+    }
+}
+
+static void input_cb(const char* data, size_t len, void* context) {
+    ti_ctx* ctx = context;
+    Cmd* cmd = ctx->cmd;
+
+    if (cmd->processStdin == TI_DONT_LISTEN ||
+        cmd->processStdin == TI_DONT_INTERCEPT) {
+        return;  // the pump handles pass-through
+    }
+    if (cmd->processStdin(cmd, data, (int)len) == 1) {
+        ti_write_all(ctx->pty->master, data, len);
+    }
+}
+
+void encapsule_cmd(Cmd* cmd) {
+    struct termios snap = get_terminal(STDIN_FILENO);
+    cmd->term_snap = snap;
+    bool is_tty = isatty(STDIN_FILENO) &&
+                  (snap.c_iflag || snap.c_oflag || snap.c_lflag || snap.c_cflag);
+
+    int flags = 0;
+    if (is_tty) {
+        set_raw_terminal(snap, STDIN_FILENO);
+        set_nonblockig_input(STDIN_FILENO, &flags);
+    }
     unset_buffering(stdout);
 
     struct winsize win;
-    ioctl(STDIN_FILENO, TIOCGWINSZ, &win);
+    if (ioctl(STDIN_FILENO, TIOCGWINSZ, &win) == -1) {
+        memset(&win, 0, sizeof(win));
+        win.ws_row = 24;
+        win.ws_col = 80;
+    }
 
-    int master_fd, slave_fd;
-
-    struct termios slave_t = cmd->term_snap;
-    if (openpty(&master_fd, &slave_fd, NULL, &slave_t, &win) == -1) {
-        perror("openpty");
+    ti_pty pty;
+    ti_pty_options opts = {.termios = is_tty ? &snap : NULL, .winsize = &win};
+    if (ti_pty_open(&pty, &opts) == -1) {
+        perror("ti_pty_open");
         exit(EXIT_FAILURE);
     }
-
-    pid_t pid = fork();
-    if (pid < 0) {
-        perror("fork");
+    if (ti_pty_spawn(&pty, (char* const*)cmd->command) == -1) {
+        perror("ti_pty_spawn");
+        ti_pty_close(&pty);
         exit(EXIT_FAILURE);
-        return;
     }
+    cmd->stdin = pty.master;
 
-    if (pid == 0) {
-        assert(dup2(slave_fd, STDOUT_FILENO) == STDOUT_FILENO);
-        assert(dup2(slave_fd, STDIN_FILENO) == STDIN_FILENO);
-        assert(dup2(slave_fd, STDERR_FILENO) == STDERR_FILENO);
+    if (cmd->onRun != NULL) cmd->onRun(cmd);
 
-        if(setsid() == -1) {
-            perror("setsid");
-            exit(EXIT_FAILURE);
-        }
+    ti_ctx ctx = {cmd, &pty};
+    ti_pump_config cfg = {
+        .input_fd = (cmd->processStdin == TI_DONT_LISTEN) ? -1 : STDIN_FILENO,
+        .output_fd = STDOUT_FILENO,
+        .timeout_ms = 10000,
+        .forward_input = (cmd->processStdin == TI_DONT_INTERCEPT),
+        .forward_output = (cmd->processStdout == TI_DONT_INTERCEPT),
+        .on_output = output_cb,
+        .on_input = input_cb,
+        .context = &ctx,
+    };
+    ti_pty_pump(&pty, &cfg);
 
-        if (ioctl(slave_fd, TIOCSCTTY, slave_fd) == -1) {
-            perror("ioctl TIOCSCTTY");
-        }
-
-        close(master_fd);
-        close(slave_fd);
-
-        execvp(*cmd->command, (char**)cmd->command);
-        perror("execvp");
-        exit(EXIT_FAILURE);
-        return;
-    }
-
-    close(slave_fd);
-    cmd->stdin = master_fd;
-    LOG("PID: "); LOGN(pid); NL;
-
-    char buffer[(STDIN_BFSIZE > STDOUT_BFSIZE?STDIN_BFSIZE:STDOUT_BFSIZE) + 1];
-    int timeout = 10000;
-    unsigned short fd_size = 0;
-    struct pollfd fd[2];
-
-    if (cmd->processStdout != TI_DONT_LISTEN) {
-        fd[0].fd = master_fd;
-        fd[0].events = POLLIN;
-        fd_size = 1;
-    }
-
-    if (cmd->processStdin != TI_DONT_LISTEN) {
-        fd[fd_size].fd = STDIN_FILENO;
-        fd[fd_size].events = POLLIN;
-        fd_size++;
-    }
-
-    int status;
-    do {
-        int ret = poll(fd, fd_size, timeout);
-        if (ret == -1) break;
-        if (ret == 0) continue;
-
-        if (cmd->onRun != NULL)
-            cmd->onRun(cmd);
-
-        if (fd[0].revents & POLLIN) {
-            int n = read(master_fd, buffer, STDOUT_BFSIZE);
-            if (n < 1) continue; 
-            buffer[n] = '\0';
-
-            if(cmd->processStdout == TI_DONT_INTERCEPT) {
-                write(STDOUT_FILENO, buffer, n);
-            } else {
-                int ret = cmd->processStdout(cmd, buffer, n);
-                switch (ret) {
-                    case 0: break;
-                    case 1: write(STDOUT_FILENO, buffer, n); break;
-                    // TODO: ERROR
-                    default: break;
-                }
-            }
-        }
-
-        if (fd[1].revents & POLLIN) {
-            int n = read(STDIN_FILENO, buffer, STDIN_BFSIZE);
-            if (n < 1) continue;
-            buffer[n] = '\0';
-
-            if(cmd->processStdin == TI_DONT_INTERCEPT) {
-                write(master_fd, buffer, n);
-            } else {
-                int ret = cmd->processStdin(cmd, buffer, n);
-                switch (ret) {
-                    case 0: break;
-                    case 1: write(master_fd, buffer, n); break;
-                    // TODO: ERROR
-                    default: break;
-                }
-            }
-        }
-    } while((waitpid(pid, &status, WNOHANG)) == 0);
-
-    close(master_fd);
+    ti_pty_close(&pty);
     set_buffering(stdout);
-    set_normal_input(STDIN_FILENO, flags);
-    set_normal_terminal(&cmd->term_snap, STDIN_FILENO);
+    if (is_tty) {
+        set_normal_input(STDIN_FILENO, flags);
+        set_normal_terminal(&snap, STDIN_FILENO);
+    }
 }

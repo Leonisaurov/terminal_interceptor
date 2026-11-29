@@ -7,7 +7,7 @@
 
 #include <unistd.h>
 #include <sys/stat.h>
-#include <asm-generic/fcntl.h>
+#include <fcntl.h>
 
 #include "string.h"
 

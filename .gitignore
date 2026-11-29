@@ -1,3 +1,5 @@
 terminal_interceptor
 *.o
+*.a
 log.txt
+tests/unit/test_pty

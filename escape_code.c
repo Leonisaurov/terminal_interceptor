@@ -1,5 +1,6 @@
 #include "escape_code.h"
 #include <stdio.h>
+#include <string.h>
 
 #ifdef DEBUG
 #include "debug.h"
@@ -211,6 +212,7 @@ const char* get_metadata_repr(EscapeCode_Type type, int subtype, int specify, ES
                                      data.position[0], data.position[1]);
                             return metadata_buffer;
                     }
+                    return "Unknown";
                 case CSI_P_CURSOR_EVENT:
                     switch (data.mouse_event.button) {
                         case MOUSE_BTN_LEFT: snprintf(metadata_buffer, 255, "<LEFT>(%d, %d)", data.mouse_event.position[0], data.mouse_event.position[1]); break;
@@ -224,6 +226,9 @@ const char* get_metadata_repr(EscapeCode_Type type, int subtype, int specify, ES
                 case CSI_REQUEST_STATUS:
                     return "\b";
             }
+            break;
+        default:
+            return "Unknown";
     }
     return "Unreachable";
 }
@@ -259,6 +264,7 @@ EscapeCode extract_escape_code(char *buffer, int *index) {
         case '%':
         case '\x20':
             *index = *index + 1;
+            /* fall through */
         case '6':
         case '7':
         case '8':
